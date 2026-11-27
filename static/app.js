@@ -3,6 +3,10 @@ const $ = (id) => document.getElementById(id);
 let currentDrillId = null;
 let controlsDisabled = false;
 
+// Version diagnostics can run several rounds at once, independently of uploads.
+const vnRounds = new Map(); // diag_id -> latest snapshot
+let vnConfig = null;
+
 const statusText = {
   queued: "排队中",
   starting: "启动服务",
@@ -218,6 +222,227 @@ $("btnTimeout").addEventListener("click", () =>
   startDrill({ loss_rate: 1, label: "丢包路径：试切新端口全丢包，预期超时退回" })
 );
 $("btnCustom").addEventListener("click", () => startDrill());
+
+function versionName(version) {
+  if (version === null || version === undefined) return "—";
+  const table = { 1: "v1", 1798521807: "v2" };
+  return table[version] || `未知(0x${Number(version).toString(16).padStart(8, "0")})`;
+}
+
+function versionLabel(version) {
+  if (version === null || version === undefined) return "—";
+  return `${versionName(version)} (0x${Number(version).toString(16).padStart(8, "0")})`;
+}
+
+function versionListText(versions) {
+  if (!versions || !versions.length) return "—";
+  return versions.map((version) => versionName(version)).join("、");
+}
+
+const vnOutcomeClass = {
+  negotiated: "ok",
+  reselect: "ok",
+  no_common_version: "bad",
+  unverified: "warn",
+  incomplete: "warn",
+};
+
+function outcomeText(value) {
+  const fallback = {
+    negotiated: "协商完成",
+    reselect: "同次连接内改选版本后完成",
+    no_common_version: "无共同版本",
+    unverified: "未核实",
+    incomplete: "握手未完成",
+  };
+  return (vnConfig?.outcome_text || {})[value] || fallback[value] || value;
+}
+
+function renderVnPolicies() {
+  const row = $("vnPolicyRow");
+  if (!vnConfig) return;
+  row.innerHTML = (vnConfig.server_policies || [])
+    .map((policy) => {
+      const versions = versionListText(policy.supported_versions);
+      const status = !vnConfig.listener_check_ok
+        ? '<span class="vn-chip meta">未检查服务端监听</span>'
+        : policy.listening
+          ? '<span class="vn-chip ok">监听就绪</span>'
+          : `<span class="vn-chip bad">监听未就绪${policy.listener_error ? `：${policy.listener_error}` : ""}</span>`;
+      return `<div class="vn-policy">
+        <strong>${policy.label} ${status}</strong>
+        <small>监听 <code>${policy.host}:${policy.port}</code> · 支持 ${versions}</small>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderVnAttempt(attempt) {
+  const outcomeClass = vnOutcomeClass[attempt.outcome] || "warn";
+  const vnReceived = attempt.version_negotiation_received
+    ? `<span class="vn-chip ok">收到：${versionListText(attempt.version_negotiation_versions)}</span>`
+    : '<span class="vn-chip none">未收到版本协商报文</span>';
+  const finalVersion = attempt.handshake_completed
+    ? versionLabel(attempt.final_handshake_version)
+    : "未完成";
+  const reselect = attempt.reselect_within_attempt
+    ? '<span class="vn-chip ok">同次连接内改选</span>'
+    : "";
+  const timedOut = attempt.timed_out ? '<span class="vn-chip warn">等待超时</span>' : "";
+  const error = attempt.error
+    ? `<p class="vn-error">${String(attempt.error).replaceAll("<", "&lt;")}</p>`
+    : "";
+
+  return `<article class="vn-attempt ${outcomeClass}">
+    <div class="vn-attempt-head">
+      <span class="vn-attempt-label">${attempt.label}</span>
+      <span class="vn-outcome ${outcomeClass}">${attempt.outcome_text || outcomeText(attempt.outcome)}</span>
+    </div>
+    <dl class="vn-facts">
+      <div>
+        <dt>客户端声明版本</dt>
+        <dd>${attempt.client_versions_text || versionListText(attempt.client_versions)}</dd>
+      </div>
+      <div>
+        <dt>实发首个 Initial 版本</dt>
+        <dd class="vn-strong">${attempt.first_initial_version_label || versionLabel(attempt.first_initial_version)}</dd>
+      </div>
+      <div>
+        <dt>收到的版本协商列表</dt>
+        <dd>${vnReceived}</dd>
+      </div>
+      <div>
+        <dt>最终握手版本</dt>
+        <dd class="vn-strong">${finalVersion}</dd>
+      </div>
+    </dl>
+    <div class="vn-tags">
+      ${attempt.no_common_version ? '<span class="vn-chip bad">双方无交集</span>' : ""}
+      ${reselect}
+      ${timedOut}
+      <span class="vn-chip meta">ODCID ${attempt.odcid ? attempt.odcid.slice(0, 12) + "…" : "—"}</span>
+      <span class="vn-chip meta">本地端口 ${portText(attempt.local_port)}</span>
+      <span class="vn-chip meta">连接尝试 ${attempt.connection_attempts ?? 1} 次</span>
+      <span class="vn-chip meta">${Number(attempt.duration_ms || 0).toFixed(0)} ms</span>
+    </div>
+    ${error}
+  </article>`;
+}
+
+function renderVnRound(round) {
+  const endpoint = round.endpoint || {};
+  const policyLine = endpoint.label
+    ? `${endpoint.label} · <code>${endpoint.host}:${endpoint.port}</code> · 支持 ${versionListText(endpoint.supported_versions)}`
+    : "—";
+  const targetText =
+    round.params?.target === "silent" ? "无响应目标（仅发首包）" : "真实服务端监听";
+  const attempts = round.attempts || [];
+  const statusMap = {
+    queued: "排队中",
+    running: "连接尝试中…",
+    completed: "已完成",
+    failed: "失败",
+  };
+  const body = attempts.length
+    ? attempts.map(renderVnAttempt).join("")
+    : '<p class="muted">正在进行两次真实连接尝试…</p>';
+  const error = round.error
+    ? `<p class="vn-error">${String(round.error).replaceAll("<", "&lt;")}</p>`
+    : "";
+
+  return `<article class="vn-round ${round.status}">
+    <div class="vn-round-head">
+      <div>
+        <strong>${round.label || round.diag_id}</strong>
+        <small>${policyLine} · ${targetText}</small>
+      </div>
+      <span class="badge ${round.status === "completed" ? "completed" : round.status === "failed" ? "failed" : "running"}">
+        ${statusMap[round.status] || round.status}
+      </span>
+    </div>
+    ${body}
+    ${error}
+  </article>`;
+}
+
+function renderVnRounds() {
+  const container = $("vnRounds");
+  const rounds = [...vnRounds.values()].sort((a, b) => b.created_at - a.created_at);
+  if (!rounds.length) {
+    container.innerHTML =
+      '<p class="muted">尚未运行诊断。每轮会各发起一次“仅 v1 客户端”和“首选 v2 兼容 v1 客户端”的真实连接尝试。</p>';
+    return;
+  }
+  container.innerHTML = rounds.map(renderVnRound).join("");
+
+  const running = rounds.filter((round) => round.status === "running" || round.status === "queued");
+  const badge = $("vnRoundBadge");
+  badge.textContent = running.length
+    ? `${running.length} 轮进行中`
+    : `最近一轮：${rounds[0].status === "completed" ? "已完成" : "失败"}`;
+  badge.className = `badge ${running.length ? "running" : rounds[0].status === "failed" ? "failed" : "completed"}`;
+}
+
+async function startVersionDiag() {
+  const payload = {
+    server_policy: $("vnServerPolicy").value,
+    target: $("vnTarget").value,
+    attempt_timeout_ms: Number($("vnTimeout").value),
+  };
+  const button = $("btnVersionDiag");
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/version-diag", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+    const round = await response.json();
+    vnRounds.set(round.diag_id, round);
+    renderVnRounds();
+  } catch (error) {
+    $("vnRoundBadge").textContent = `启动失败：${error.message}`;
+    $("vnRoundBadge").className = "badge failed";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function pollVersionDiag() {
+  const active = [...vnRounds.values()].filter(
+    (round) => round.status === "running" || round.status === "queued"
+  );
+  if (!active.length) return;
+  await Promise.all(
+    active.map(async (round) => {
+      try {
+        const response = await fetch(`/api/version-diag/${round.diag_id}`, { cache: "no-store" });
+        if (!response.ok) return;
+        vnRounds.set(round.diag_id, await response.json());
+      } catch (error) {
+        /* keep previous snapshot; next tick retries */
+      }
+    })
+  );
+  renderVnRounds();
+}
+
+async function loadVersionDiagConfig() {
+  try {
+    const response = await fetch("/api/version-diag/config", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    vnConfig = await response.json();
+    renderVnPolicies();
+  } catch (error) {
+    $("vnPolicyRow").innerHTML = `<p class="muted">读取版本策略失败：${error.message}</p>`;
+  }
+}
+
+$("btnVersionDiag").addEventListener("click", startVersionDiag);
+
+setInterval(pollVersionDiag, 500);
+loadVersionDiagConfig();
 
 fetch("/api/health")
   .then((r) => r.json())

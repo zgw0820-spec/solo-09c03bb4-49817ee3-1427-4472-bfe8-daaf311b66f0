@@ -9,12 +9,18 @@ services:
       HTTP_PORT: "8081"
       QUIC_HOST: "0.0.0.0"
       QUIC_PORT: "4433"
+      # Dedicated version-policy listeners for the diagnostics panel.
+      SERVER_DIAG_V1_PORT: "4443"
+      SERVER_DIAG_V2_PORT: "4444"
+      SERVER_VERSION_POLICY: "v1_only,v2_only"
       DATA_DIR: "/data"
     volumes:
       - drill-data:/data
     expose:
       - "8081"
       - "4433/udp"
+      - "4443/udp"
+      - "4444/udp"
     healthcheck:
       test:
         - CMD
@@ -69,6 +75,10 @@ services:
       SERVER_STATUS_URL: "http://quic-server:8081"
       RELAY_QUIC_HOST: "relay"
       RELAY_QUIC_PORT: "8443"
+      # Version diagnostics connect straight to the server's policy listeners.
+      QUIC_DIAG_HOST: "quic-server"
+      QUIC_DIAG_V1_PORT: "4443"
+      QUIC_DIAG_V2_PORT: "4444"
     ports:
       - "8080:8080"
     depends_on:

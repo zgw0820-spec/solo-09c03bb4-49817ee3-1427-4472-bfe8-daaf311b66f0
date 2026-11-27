@@ -109,15 +109,255 @@ def run_scenario(web_port: int, loss_rate: float, label: str) -> Dict[str, Any]:
         "label": label,
     }
     created = httpx.post(f"{base}/api/drills", json=payload, timeout=5).json()
-    drill_id = created["drill_id"]
-    deadline = time.monotonic() + 45
+    return wait_for_drill(base, created["drill_id"])
+
+
+def wait_for_drill(base: str, drill_id: str, timeout: float = 45) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
     last: Dict[str, Any] = {}
     while time.monotonic() < deadline:
         last = httpx.get(f"{base}/api/drills/{drill_id}", timeout=5).json()
         if last.get("status") in {"completed", "failed", "cancelled"}:
             return last
         time.sleep(0.2)
-    raise AssertionError(f"scenario timed out: {json.dumps(last, ensure_ascii=False)[:4000]}")
+    raise AssertionError(f"drill timed out: {json.dumps(last, ensure_ascii=False)[:4000]}")
+
+
+def start_drill_async(base: str, label: str) -> str:
+    payload = {
+        "segment_count": 4,
+        "segment_size_kib": 16,
+        "switch_after": 1,
+        "segment_delay_ms": 200,
+        "validation_timeout_ms": 2500,
+        "ack_timeout_ms": 5000,
+        "loss_rate": 0.0,
+        "label": label,
+    }
+    return httpx.post(f"{base}/api/drills", json=payload, timeout=5).json()["drill_id"]
+
+
+def start_version_diag(base: str, **payload: Any) -> str:
+    response = httpx.post(f"{base}/api/version-diag", json=payload, timeout=5)
+    response.raise_for_status()
+    return response.json()["diag_id"]
+
+
+def wait_for_version_diag(base: str, diag_id: str, timeout: float = 30) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = httpx.get(f"{base}/api/version-diag/{diag_id}", timeout=5).json()
+        if last.get("status") in {"completed", "failed"}:
+            return last
+        time.sleep(0.1)
+    raise AssertionError(
+        f"version diagnostic timed out: {json.dumps(last, ensure_ascii=False)[:4000]}"
+    )
+
+
+def attempt_by_key(round_snapshot: Dict[str, Any], key: str) -> Dict[str, Any]:
+    for attempt in round_snapshot.get("attempts") or []:
+        if attempt["key"] == key:
+            return attempt
+    raise AssertionError(f"missing attempt {key}: {round_snapshot}")
+
+
+def version_diagnostics_check(web_port: int) -> Dict[str, Any]:
+    """Run the version-negotiation diagnostics through the public web API.
+
+    Covers: reselection inside one connection attempt (server v1-only with a
+    v2-preferred client), no-common-version evidence, the unverified/timeout
+    verdict, and two differently-configured rounds running in parallel while a
+    normal upload drill also runs.
+    """
+
+    base = f"http://127.0.0.1:{web_port}"
+
+    config = httpx.get(f"{base}/api/version-diag/config", timeout=5)
+    config.raise_for_status()
+    config_body = config.json()
+    assert {policy["policy"] for policy in config_body["server_policies"]} == {
+        "v1_only",
+        "v2_only",
+    }, config_body
+    assert [profile["key"] for profile in config_body["client_profiles"]] == [
+        "v1_only",
+        "v2_prefer_v1",
+    ], config_body
+
+    # --- Round A: server v1-only. v2-preferred client must reselect v1 within
+    # the same attempt; v1-only client negotiates directly.
+    round_a = wait_for_version_diag(
+        base, start_version_diag(base, server_policy="v1_only", target="server")
+    )
+    assert round_a["status"] == "completed", round_a
+    assert round_a["endpoint"]["port"] is not None, round_a
+    attempt_a_v1 = attempt_by_key(round_a, "v1_only")
+    attempt_a_v2 = attempt_by_key(round_a, "v2_prefer_v1")
+
+    assert attempt_a_v1["first_initial_version"] == 1, attempt_a_v1
+    assert attempt_a_v1["version_negotiation_received"] is False, attempt_a_v1
+    assert attempt_a_v1["handshake_completed"] is True, attempt_a_v1
+    assert attempt_a_v1["final_handshake_version"] == 1, attempt_a_v1
+    assert attempt_a_v1["outcome"] == "negotiated", attempt_a_v1
+
+    assert attempt_a_v2["first_initial_version"] == 0x6B3343CF, attempt_a_v2
+    assert attempt_a_v2["version_negotiation_received"] is True, attempt_a_v2
+    assert attempt_a_v2["version_negotiation_versions"] == [1], attempt_a_v2
+    assert attempt_a_v2["handshake_completed"] is True, attempt_a_v2
+    assert attempt_a_v2["final_handshake_version"] == 1, attempt_a_v2
+    assert attempt_a_v2["outcome"] == "reselect", attempt_a_v2
+    assert attempt_a_v2["reselect_within_attempt"] is True, attempt_a_v2
+    assert attempt_a_v2["connection_attempts"] == 1, attempt_a_v2
+    assert attempt_a_v2["odcid"] and attempt_a_v2["local_port"], attempt_a_v2
+    assert round_a["reselect_within_attempt_observed"] is True, round_a
+
+    # --- Round B: server v2-only. The v1-only client gets a VN packet whose
+    # list has no intersection with its own versions -> 无共同版本.
+    round_b = wait_for_version_diag(
+        base, start_version_diag(base, server_policy="v2_only", target="server")
+    )
+    attempt_b_v1 = attempt_by_key(round_b, "v1_only")
+    attempt_b_v2 = attempt_by_key(round_b, "v2_prefer_v1")
+    assert attempt_b_v1["first_initial_version"] == 1, attempt_b_v1
+    assert attempt_b_v1["version_negotiation_received"] is True, attempt_b_v1
+    assert attempt_b_v1["version_negotiation_versions"] == [0x6B3343CF], attempt_b_v1
+    assert attempt_b_v1["handshake_completed"] is False, attempt_b_v1
+    assert attempt_b_v1["outcome"] == "no_common_version", attempt_b_v1
+    assert attempt_b_v1["no_common_version"] is True, attempt_b_v1
+
+    assert attempt_b_v2["first_initial_version"] == 0x6B3343CF, attempt_b_v2
+    assert attempt_b_v2["version_negotiation_received"] is False, attempt_b_v2
+    assert attempt_b_v2["final_handshake_version"] == 0x6B3343CF, attempt_b_v2
+    assert attempt_b_v2["outcome"] == "negotiated", attempt_b_v2
+
+    # --- Round C: silent target -> handshake never completes and no VN packet
+    # arrives, so the page must show 未核实 rather than a fabricated result.
+    round_c = wait_for_version_diag(
+        base,
+        start_version_diag(
+            base, server_policy="v1_only", target="silent", attempt_timeout_ms=800
+        ),
+    )
+    for key in ("v1_only", "v2_prefer_v1"):
+        attempt = attempt_by_key(round_c, key)
+        assert attempt["handshake_completed"] is False, attempt
+        assert attempt["version_negotiation_received"] is False, attempt
+        assert attempt["timed_out"] is True, attempt
+        assert attempt["outcome"] == "unverified", attempt
+        assert attempt["first_initial_version"] is not None, attempt
+
+    # --- Parallel: two differently-configured rounds plus a normal upload drill
+    # all in flight at once. The silent target holds each round open for the
+    # configured timeout, so overlap is deterministic and the timeout verdict is
+    # exercised concurrently with the other work.
+    parallel_upload = start_drill_async(base, "并行上传：与版本诊断同时进行")
+    parallel_a = start_version_diag(
+        base, server_policy="v1_only", target="server", label="并行 A（真实 v1 策略）"
+    )
+    parallel_b = start_version_diag(
+        base, server_policy="v2_only", target="server", label="并行 B（真实 v2 策略）"
+    )
+    parallel_slow_v1 = start_version_diag(
+        base,
+        server_policy="v1_only",
+        target="silent",
+        attempt_timeout_ms=1200,
+        label="并行 C（v1 策略 + 超时）",
+    )
+    parallel_slow_v2 = start_version_diag(
+        base,
+        server_policy="v2_only",
+        target="silent",
+        attempt_timeout_ms=1200,
+        label="并行 D（v2 策略 + 超时）",
+    )
+    par_a = wait_for_version_diag(base, parallel_a)
+    par_b = wait_for_version_diag(base, parallel_b)
+    par_slow_v1 = wait_for_version_diag(base, parallel_slow_v1)
+    par_slow_v2 = wait_for_version_diag(base, parallel_slow_v2)
+    parallel_drill = wait_for_drill(base, parallel_upload)
+
+    assert attempt_by_key(par_a, "v2_prefer_v1")["outcome"] == "reselect", par_a
+    assert attempt_by_key(par_a, "v1_only")["outcome"] == "negotiated", par_a
+    assert attempt_by_key(par_b, "v1_only")["outcome"] == "no_common_version", par_b
+    assert attempt_by_key(par_b, "v2_prefer_v1")["outcome"] == "negotiated", par_b
+    assert attempt_by_key(par_slow_v1, "v1_only")["outcome"] == "unverified", par_slow_v1
+    assert attempt_by_key(par_slow_v2, "v2_prefer_v1")["outcome"] == "unverified", par_slow_v2
+    assert par_a["endpoint"]["policy"] == "v1_only", par_a
+    assert par_b["endpoint"]["policy"] == "v2_only", par_b
+    # Two rounds with different server policies were genuinely running at the
+    # same time, and each still produced its own policy-specific verdict.
+    overlapping = (
+        par_slow_v1["started_at"] < par_slow_v2["completed_at"]
+        and par_slow_v2["started_at"] < par_slow_v1["completed_at"]
+    )
+    assert overlapping, (par_slow_v1["started_at"], par_slow_v1["completed_at"],
+                         par_slow_v2["started_at"], par_slow_v2["completed_at"])
+    assert parallel_drill["status"] == "completed", parallel_drill.get("error")
+
+    parallel_list = httpx.get(f"{base}/api/version-diag", timeout=5).json()
+    assert parallel_list["peak_concurrent_rounds"] >= 2, parallel_list
+
+    # --- Normal upload still works after all diagnostics.
+    post = run_scenario(web_port, 0.0, "诊断后普通上传")
+    assert post["status"] == "completed", post.get("error")
+    assert (post.get("server") or {}).get("unique_bytes") == post["total_bytes"], post
+
+    return {
+        "round_v1_only": {
+            "diag_id": round_a["diag_id"],
+            "v1_client": {
+                "first_initial_version": attempt_a_v1["first_initial_version_label"],
+                "vn": attempt_a_v1["version_negotiation_labels"],
+                "final": attempt_a_v1["final_handshake_version_label"],
+                "outcome": attempt_a_v1["outcome"],
+            },
+            "v2_preferred_client": {
+                "first_initial_version": attempt_a_v2["first_initial_version_label"],
+                "vn": attempt_a_v2["version_negotiation_labels"],
+                "final": attempt_a_v2["final_handshake_version_label"],
+                "outcome": attempt_a_v2["outcome"],
+                "reselect_within_attempt": attempt_a_v2["reselect_within_attempt"],
+            },
+        },
+        "round_v2_only": {
+            "diag_id": round_b["diag_id"],
+            "v1_client": {
+                "first_initial_version": attempt_b_v1["first_initial_version_label"],
+                "vn": attempt_b_v1["version_negotiation_labels"],
+                "final": "未完成",
+                "outcome": attempt_b_v1["outcome"],
+            },
+            "v2_preferred_client": {
+                "first_initial_version": attempt_b_v2["first_initial_version_label"],
+                "vn": [],
+                "final": attempt_b_v2["final_handshake_version_label"],
+                "outcome": attempt_b_v2["outcome"],
+            },
+        },
+        "timeout_round": {
+            "diag_id": round_c["diag_id"],
+            "outcomes": [
+                attempt_by_key(round_c, key)["outcome"]
+                for key in ("v1_only", "v2_prefer_v1")
+            ],
+        },
+        "parallel": {
+            "diag_v1_only": attempt_by_key(par_a, "v2_prefer_v1")["outcome"],
+            "diag_v2_only": attempt_by_key(par_b, "v1_only")["outcome"],
+            "diag_silent_v1": attempt_by_key(par_slow_v1, "v1_only")["outcome"],
+            "diag_silent_v2": attempt_by_key(par_slow_v2, "v2_prefer_v1")["outcome"],
+            "rounds_overlapped_in_time": overlapping,
+            "peak_concurrent_rounds": parallel_list["peak_concurrent_rounds"],
+            "upload_status": parallel_drill["status"],
+            "upload_unique_bytes": (parallel_drill.get("server") or {}).get(
+                "unique_bytes"
+            ),
+        },
+        "post_diag_upload_status": post["status"],
+    }
 
 
 def assert_common(drill: Dict[str, Any]) -> Dict[str, Any]:
@@ -211,6 +451,8 @@ def main() -> int:
     relay_http = free_port()
     quic_udp = free_udp_port()
     relay_udp = free_udp_port()
+    diag_v1_udp = free_udp_port()
+    diag_v2_udp = free_udp_port()
 
     base_env = os.environ.copy()
     base_env.update(
@@ -228,6 +470,8 @@ def main() -> int:
             "HTTP_PORT": str(server_http),
             "QUIC_HOST": "127.0.0.1",
             "QUIC_PORT": str(quic_udp),
+            "SERVER_DIAG_V1_PORT": str(diag_v1_udp),
+            "SERVER_DIAG_V2_PORT": str(diag_v2_udp),
         }
     )
     relay_env = base_env.copy()
@@ -250,6 +494,9 @@ def main() -> int:
             "SERVER_STATUS_URL": f"http://127.0.0.1:{server_http}",
             "RELAY_QUIC_HOST": "127.0.0.1",
             "RELAY_QUIC_PORT": str(relay_udp),
+            "QUIC_DIAG_HOST": "127.0.0.1",
+            "QUIC_DIAG_V1_PORT": str(diag_v1_udp),
+            "QUIC_DIAG_V2_PORT": str(diag_v2_udp),
         }
     )
 
@@ -294,6 +541,8 @@ def main() -> int:
             duplicate_idempotency_check(quic_udp, f"http://127.0.0.1:{server_http}")
         )
 
+        versions = version_diagnostics_check(web_http)
+
         summary = {
             "run_dir": str(run_dir),
             "success": {
@@ -319,6 +568,7 @@ def main() -> int:
                 "dropped_s2c": relay.get("dropped_s2c"),
             },
             "duplicate_idempotency": duplicate,
+            "version_diagnostics": versions,
         }
         print("E2E_OK")
         print(json.dumps(summary, ensure_ascii=False, indent=2))

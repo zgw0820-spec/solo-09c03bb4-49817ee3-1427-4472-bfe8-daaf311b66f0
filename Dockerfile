@@ -16,6 +16,6 @@ COPY static ./static
 RUN mkdir -p /data && useradd --create-home --uid 10001 drill && chown -R drill:drill /data /app
 USER drill
 
-EXPOSE 8080 8081 8082 8443/udp 4433/udp
+EXPOSE 8080 8081 8082 8443/udp 4433/udp 4443/udp 4444/udp
 
 CMD ["python", "-m", "app.web"]

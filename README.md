@@ -26,6 +26,87 @@ http://localhost:8080
 
 也可以在“高级参数”里调整分段数、分段大小、切换点、验证超时和新路径随机丢包率。
 
+页面下方还有独立的 **版本协商诊断** 面板（与上传演练互不影响）：见
+[版本协商诊断](#版本协商诊断)。普通上传本身也以“首选 v2、兼容 v1”的客户端配置
+发起，服务端上传监听同时支持两版。
+
+## 版本协商诊断
+
+真实复现“客户端首选 QUIC v2、服务端仅支持 v1，于是首个 Initial 用 v2 发出，
+随后在同一次连接尝试内改选 v1 完成握手”的过程，并逐次给出原始证据。
+
+### 服务端可选策略
+
+QUIC 服务端在原有上传监听 `4433/udp`（继续同时支持 v1/v2，普通上传不受影响）
+之外，额外开了两个只接受单一版本的独立诊断监听：
+
+| 策略 | Compose 内地址 | 支持版本 |
+| --- | --- | --- |
+| `v1_only` | `quic-server:4443/udp` | 仅 v1 |
+| `v2_only` | `quic-server:4444/udp` | 仅 v2 |
+
+它们由 `SERVER_VERSION_POLICY`（默认 `v1_only,v2_only`）和
+`SERVER_DIAG_V1_PORT` / `SERVER_DIAG_V2_PORT` 控制。aioquic 对不认识的版本会用
+真实 Version Negotiation 报文回应，报文里只列该监听支持的版本，因此这就是真实
+的“服务端仅支持 vN”行为，而不是页面模拟。
+
+### 每轮诊断发起两次真实连接尝试
+
+一轮诊断固定包含两个客户端配置（`app/diagnostics.py`）：
+
+- **客户端仅支持 v1**：`supported_versions = [v1]`；
+- **客户端首选 v2、兼容 v1**：`supported_versions = [v2, v1]`，首包必为 v2。
+
+每次尝试都新建一个 `QuicConnection`、一个独立的 UDP socket，只调用一次
+`connect()`；版本改选必须发生在这次尝试内部（aioquic 收到 VN 后清空 flight、
+重置包号并在同一对象上重发 Initial）。页面按 `connection_attempts=1` 和
+`reselect_within_attempt` 标明这一点。逐次显示：
+
+1. **实发首个 Initial 的版本**：从实际发出的数据报里解析长包头得到；
+2. **收到的版本协商列表**：只认本次尝试中、目的 CID 等于本连接 host CID 的
+   VN 报文，避免把上一轮残留报文误算进来；
+3. **最终握手版本**：取自 `HandshakeCompleted` 事件时的版本。
+
+### 判定口径
+
+| 显示 | 触发条件 |
+| --- | --- |
+| 协商完成 | 握手完成且没有改选 |
+| 同次连接内改选版本后完成 | 握手完成，且首包版本 ≠ 最终版本，且收到过一次本次 VN |
+| **无共同版本** | 收到了本次的版本协商报文，且客户端版本与报文中版本无交集 |
+| **未核实** | 握手未完成，且没有收到本次的版本协商报文 |
+| 握手未完成 | 收到 VN 且有交集，但握手仍未完成 |
+
+### 并行
+
+两轮不同配置的诊断可以同时运行：每轮各自独立连接、独立超时、独立判定；普通
+上传和 relay 换网行为不受影响。页面为每轮单独渲染卡片，不会互相覆盖。
+
+### 自己发一轮
+
+```bash
+# 服务端仅支持 v1：首选 v2 的客户端应显示“同次连接内改选版本后完成”
+curl -X POST http://localhost:8080/api/version-diag \
+  -H 'Content-Type: application/json' \
+  -d '{"server_policy":"v1_only","target":"server"}'
+
+# 服务端仅支持 v2：仅 v1 客户端应显示“无共同版本”
+curl -X POST http://localhost:8080/api/version-diag \
+  -H 'Content-Type: application/json' \
+  -d '{"server_policy":"v2_only","target":"server"}'
+
+# 无响应目标：真实发首包但收不到任何回包，应显示“未核实”
+curl -X POST http://localhost:8080/api/version-diag \
+  -H 'Content-Type: application/json' \
+  -d '{"server_policy":"v1_only","target":"silent","attempt_timeout_ms":1200}'
+
+curl http://localhost:8080/api/version-diag/<diag_id>
+curl http://localhost:8080/api/version-diag/config
+```
+
+`target=silent` 会绑定一个从不响应的本地 UDP 端口，用于稳定复现“握手未完成又
+缺少版本协商证据 → 未核实”，不依赖真实网络丢包。
+
 ## 服务拓扑
 
 ```text
@@ -39,10 +120,13 @@ relay（FastAPI 控制面 + 异步 UDP 转发器）
   │  面向 quic-server 的 egress 源端口：old ──切换──▶ trial/new
   ▼
 quic-server（aioquic 服务端 + FastAPI 状态/接收计数 API + /data 落盘）
+  ▲
+  └── 版本协商诊断：web 直接连 quic-server:4443（仅 v1）/ 4444（仅 v2）
+      独立 UDP socket，每轮两次真实连接尝试，不经 relay
 ```
 
 Compose 中只向宿主机发布 Web 端口 `8080`；`8081`、`8082`、`4433/udp`、
-`8443/udp` 仅在 Compose 网络内暴露。
+`8443/udp`、`4443/udp`、`4444/udp` 仅在 Compose 网络内暴露。
 
 ## 页面显示的信息
 
@@ -149,12 +233,22 @@ curl http://localhost:8080/api/drills/<drill_id>
 
 ```text
 GET  http://quic-server:8081/health
+GET  http://quic-server:8081/versions
 POST http://quic-server:8081/drills
 GET  http://quic-server:8081/drills/<drill_id>
 GET  http://relay:8082/relay/state
 POST http://relay:8082/relay/reset
 POST http://relay:8082/relay/switch
 POST http://relay:8082/relay/revert
+```
+
+版本协商诊断（Web 编排器）：
+
+```text
+GET  http://localhost:8080/api/version-diag/config
+POST http://localhost:8080/api/version-diag
+GET  http://localhost:8080/api/version-diag
+GET  http://localhost:8080/api/version-diag/<diag_id>
 ```
 
 ## 本地不使用 Docker 的端到端试跑
@@ -167,16 +261,20 @@ python3 -m pip install -r requirements.txt
 python3 scripts/e2e_check.py
 ```
 
-也可以单独运行基础组帧单元测试：
+脚本会在随机端口启动三个子进程，除原有成功切换/超时退回/幂等检查外，还会通过
+公开 Web API 实际执行版本协商诊断：v1-only 服务端下的改选、v2-only 服务端下的
+无共同版本、无响应目标的未核实，以及“两轮不同策略诊断 + 普通上传”同时运行。
+
+也可以单独运行基础组帧与版本判定单元测试：
 
 ```bash
-PYTHONPATH=. python3 -m pytest -q tests/test_framing.py
+PYTHONPATH=. python3 -m pytest -q tests/
 ```
 
 想手动起三个本地进程（不使用随机端口脚本）时，分别运行：
 
 ```bash
-python -m app.server   # QUIC/UDP 4433 + 状态 HTTP 8081
+python -m app.server   # QUIC/UDP 4433（v1+v2）+ 诊断监听 4443/4444 + 状态 HTTP 8081
 python -m app.relay    # UDP 8443 + 控制 HTTP 8082，转发到 127.0.0.1:4433
 python -m app.web      # http://localhost:8080
 ```
@@ -188,7 +286,7 @@ python -m app.web      # http://localhost:8080
 ```text
 python3 -m compileall -q app scripts
 node --check static/app.js
-PYTHONPATH=. python3 -m pytest -q tests/test_framing.py
+PYTHONPATH=. python3 -m pytest -q tests/
 python3 scripts/e2e_check.py
 /tmp/compose-tool/docker-compose -f docker-compose.yml config --quiet
 ```
@@ -197,7 +295,7 @@ python3 scripts/e2e_check.py
 
 - Python 编译通过；
 - 浏览器 JavaScript 语法检查通过；
-- 2 个组帧单元测试通过；
+- 11 个单元测试通过（组帧 + 版本判定/证据归类）；
 - Compose v2.39.1 `config --quiet` 校验通过；
 - E2E 输出 `E2E_OK`。
 
@@ -206,17 +304,17 @@ python3 scripts/e2e_check.py
 ```json
 {
   "success": {
-    "old_port": 54884,
-    "new_port": 39841,
-    "actual_peer_port": 39841,
+    "old_port": 36225,
+    "new_port": 58062,
+    "actual_peer_port": 58062,
     "unique_bytes": 65536,
     "storage_write_syscalls": 4,
     "duplicate_received": 0
   },
   "timeout_fallback": {
-    "old_port": 43726,
-    "new_port": 47848,
-    "actual_peer_port": 43726,
+    "old_port": 56615,
+    "new_port": 37780,
+    "actual_peer_port": 56615,
     "unique_bytes": 65536,
     "storage_write_syscalls": 4,
     "duplicate_received": 0,
@@ -228,6 +326,49 @@ python3 scripts/e2e_check.py
     "storage_write_syscalls": 1,
     "duplicate_received": 1,
     "unique_bytes": 4096
+  },
+  "version_diagnostics": {
+    "round_v1_only": {
+      "v1_client": {
+        "first_initial_version": "v1 (0x00000001)",
+        "vn": [],
+        "final": "v1 (0x00000001)",
+        "outcome": "negotiated"
+      },
+      "v2_preferred_client": {
+        "first_initial_version": "v2 (0x6b3343cf)",
+        "vn": ["v1 (0x00000001)"],
+        "final": "v1 (0x00000001)",
+        "outcome": "reselect",
+        "reselect_within_attempt": true
+      }
+    },
+    "round_v2_only": {
+      "v1_client": {
+        "first_initial_version": "v1 (0x00000001)",
+        "vn": ["v2 (0x6b3343cf)"],
+        "final": "未完成",
+        "outcome": "no_common_version"
+      },
+      "v2_preferred_client": {
+        "first_initial_version": "v2 (0x6b3343cf)",
+        "vn": [],
+        "final": "v2 (0x6b3343cf)",
+        "outcome": "negotiated"
+      }
+    },
+    "timeout_round": { "outcomes": ["unverified", "unverified"] },
+    "parallel": {
+      "diag_v1_only": "reselect",
+      "diag_v2_only": "no_common_version",
+      "diag_silent_v1": "unverified",
+      "diag_silent_v2": "unverified",
+      "rounds_overlapped_in_time": true,
+      "peak_concurrent_rounds": 2,
+      "upload_status": "completed",
+      "upload_unique_bytes": 65536
+    },
+    "post_diag_upload_status": "completed"
   }
 }
 ```
@@ -237,20 +378,38 @@ python3 scripts/e2e_check.py
 - 成功时服务端实际 peer 端口变为新端口，且新端口已验证；
 - 全丢包时 relay 丢弃试切报文，超时后服务端实际 peer 端口恢复为旧端口；
 - 两种场景所有唯一字节均收齐，4 段对应 4 次首次写入；
-- 显式重发同一段时第二次被识别为重复，落盘写次数仍为 1。
+- 显式重发同一段时第二次被识别为重复，落盘写次数仍为 1；
+- 仅 v1 服务端下，首选 v2 的客户端首包为 v2、收到 `[v1]` 的版本协商报文、
+  最终以 v1 完成握手，且 `reselect_within_attempt=true`（同一次连接尝试）；
+- 仅 v2 服务端下，仅 v1 客户端首包为 v1、收到 `[v2]`、握手未完成，判定为
+  “无共同版本”；
+- 无响应目标下首包真实发出但无任何回包，判定为“未核实”；
+- 两轮不同策略诊断在时间上真实重叠（`rounds_overlapped_in_time=true`），各自
+  得出与自己策略一致的结果，期间与之后的普通上传都成功；
+- 前端在 jsdom 中渲染过全部结果分支（协商完成/改选/无共同版本/未核实/失败）。
 
 ## 已知限制 / 未完成部分
 
-- 编写和验证此仓库的沙箱中没有 Docker daemon，因此没有实际执行
-  `docker compose up --build` 启动容器；已用 Compose standalone 校验配置，并用
-  本地三进程 E2E 覆盖同一条代码路径。首次在有 Docker 的机器上构建时仍可能遇到
-  基础镜像/网络拉取问题。
+- 编写和验证此仓库的沙箱中没有可用的 Docker daemon（非 root、`unshare` 被禁止，
+  静态搭起的 `dockerd` 以“需要 root 权限”退出），因此没有实际执行
+  `docker compose up --build` 启动容器；已用 Docker Compose v2.39.1
+  `config --quiet` 校验配置，并用本地三进程 E2E 覆盖同一条代码路径（含新增的
+  诊断监听）。首次在有 Docker 的机器上构建时仍可能遇到基础镜像/网络拉取问题。
 - 这是单机演练工具，relay 控制面当前按“一次一笔演练”设计；页面会在演练结束前
   禁用开始按钮。未把 relay 改造成多演练并发的 egress/NAT 表。
+- 版本协商诊断绕开 relay 直连 `quic-server` 的专用监听；它验证的是版本协商，
+  不经过 NAT/路径验证链路。
+- 判定“改选发生在同一次连接尝试内”依赖：每次尝试只 `connect()` 一次、只用一个
+  `QuicConnection` 和一个 UDP socket，并以 aioquic 原生在同对象内重发 Initial
+  的行为为依据；没有逐字节比对两次 Initial 的 DCID/CID 归属之外的重放保护。
+- “收到本次的版本协商报文”仅认目的 CID 等于本连接 host CID 的 VN 报文；若服务端
+  以其他 CID 发送 VN，会被判为“未核实”而不是误报。
 - 使用自签证书并在客户端关闭证书校验，仅适用于隔离的本地 Compose 网络，不是
   生产安全配置。
 - 丢包支持 `0..1` 随机概率和一键 100% 丢弃；没有实现延迟、乱序、带宽限制或
   可复现丢包种子。
-- 没有集成真实浏览器自动化/截图；前端逻辑通过语法检查和 API 级 E2E 间接验证。
-- 为了可观测性依赖了 aioquic 1.2.0 的私有 `_network_paths` 字段；升级 aioquic
-  版本时需要重新核对该观察者。
+- 没有集成真实浏览器自动化/截图；前端逻辑通过语法检查、jsdom 渲染检查和 API 级
+  E2E 间接验证。
+- 为了可观测性依赖了 aioquic 1.2.0 的私有字段（`_network_paths`、`_version`、
+  `_original_destination_connection_id`，以及 `QuicConnection.datagrams_to_send`
+  的记录子类），升级 aioquic 版本时需要重新核对这些观察点。

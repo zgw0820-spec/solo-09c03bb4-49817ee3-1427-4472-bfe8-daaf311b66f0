@@ -123,6 +123,45 @@
         </div>
       </section>
 
+      <section class="panel version-panel">
+        <div class="panel-title-row">
+          <h2>版本协商诊断</h2>
+          <span class="badge idle" id="vnRoundBadge">尚未运行</span>
+        </div>
+        <p class="muted vn-intro">
+          本页发起真实 QUIC 连接尝试：客户端首选 QUIC v2 时，首个 Initial 仍使用 v2；
+          若服务端仅支持 v1，会在同一次连接尝试内收到版本协商报文并改选 v1 完成握手。
+          服务端提供“仅支持 v1 / 仅支持 v2”两个独立监听；两轮不同配置可同时运行。
+        </p>
+
+        <div class="vn-controls">
+          <label>服务端版本策略
+            <select id="vnServerPolicy">
+              <option value="v1_only">服务端仅支持 v1</option>
+              <option value="v2_only">服务端仅支持 v2</option>
+            </select>
+          </label>
+          <label>诊断目标
+            <select id="vnTarget">
+              <option value="server">真实服务端监听</option>
+              <option value="silent">无响应目标（演示超时未核实）</option>
+            </select>
+          </label>
+          <label>尝试超时 ms
+            <input id="vnTimeout" type="number" min="300" max="30000" step="100" value="2500" />
+          </label>
+          <button class="primary" id="btnVersionDiag" type="button">发起一轮两项连接尝试</button>
+        </div>
+
+        <div class="vn-policy-row" id="vnPolicyRow">
+          <p class="muted">正在读取服务端版本策略…</p>
+        </div>
+
+        <div class="vn-rounds" id="vnRounds">
+          <p class="muted">尚未运行诊断。每轮会各发起一次“仅 v1 客户端”和“首选 v2 兼容 v1 客户端”的真实连接尝试。</p>
+        </div>
+      </section>
+
       <section class="panel segments-panel">
         <div class="panel-title-row">
           <h2>分段状态</h2>
@@ -141,6 +180,7 @@
 
     <footer>
       判定口径：切换成功必须看到服务端 <code>validated_ports</code> 包含新源端口；超时未看到则 relay 回退旧端口。
+      版本协商诊断：收到本轮版本协商报文且双方版本无交集显示“无共同版本”；握手未完成又没有该报文显示“未核实”。
     </footer>
 
     <script src="/static/app.js"></script>

@@ -20,6 +20,7 @@ from aioquic.quic.configuration import QuicConfiguration
 
 from .cert_utils import ensure_self_signed_cert
 from .framing import ALPN_PROTOCOL, read_frame
+from .quic_versions import SERVER_POLICY_VERSIONS, VERSION_1, VERSION_2
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
@@ -27,6 +28,20 @@ QUIC_HOST = os.getenv("QUIC_HOST", "0.0.0.0")
 QUIC_PORT = int(os.getenv("QUIC_PORT", "4433"))
 HTTP_HOST = os.getenv("HTTP_HOST", "0.0.0.0")
 HTTP_PORT = int(os.getenv("HTTP_PORT", "8081"))
+# Dedicated version-negotiation listeners. The main upload listener keeps
+# supporting both versions so normal uploads are unaffected; these two only
+# exist so the drill page can reproduce server-side version policy.
+DIAG_V1_PORT = int(os.getenv("SERVER_DIAG_V1_PORT", "4443"))
+DIAG_V2_PORT = int(os.getenv("SERVER_DIAG_V2_PORT", "4444"))
+DIAG_POLICIES = [
+    policy
+    for policy in ("v1_only", "v2_only")
+    if policy
+    in {
+        token.strip()
+        for token in os.getenv("SERVER_VERSION_POLICY", "v1_only,v2_only").split(",")
+    }
+]
 
 
 class DrillInitRequest(BaseModel):
@@ -224,6 +239,8 @@ class ServerState:
         self.drills: Dict[str, DrillState] = {}
         self.connections: Dict[str, ConnectionObservation] = {}
         self.background_tasks: set[asyncio.Task[None]] = set()
+        self.diag_listeners: Dict[str, Dict[str, Any]] = {}
+        self.diag_errors: Dict[str, str] = {}
 
     def create_drill(self, req: DrillInitRequest) -> DrillState:
         if req.drill_id in self.drills:
@@ -451,12 +468,7 @@ def stream_handler_factory(state: ServerState):
     return _spawn_handler
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    cert_path, key_path = ensure_self_signed_cert(
-        DATA_DIR / "certs" / "server.pem",
-        DATA_DIR / "certs" / "server-key.pem",
-    )
+def build_quic_configuration(cert_path: Path, key_path: Path) -> QuicConfiguration:
     configuration = QuicConfiguration(
         is_client=False,
         alpn_protocols=[ALPN_PROTOCOL],
@@ -464,6 +476,44 @@ async def lifespan(app: FastAPI):
         max_stream_data=64 * 1024 * 1024,
     )
     configuration.load_cert_chain(cert_path, key_path)
+    return configuration
+
+
+async def serve_version_policy(
+    policy: str,
+    host: str,
+    port: int,
+    cert_path: Path,
+    key_path: Path,
+) -> Any:
+    """Start a diagnostic listener that only accepts one QUIC version.
+
+    aioquic replies to an unknown version in a client's Initial with a real
+    Version Negotiation packet listing only ``supported_versions``. That is
+    exactly the server-policy condition this drill wants to reproduce.
+    """
+
+    configuration = build_quic_configuration(cert_path, key_path)
+    configuration.supported_versions = list(SERVER_POLICY_VERSIONS[policy])
+    return await serve(
+        host,
+        port,
+        configuration=configuration,
+        create_protocol=functools.partial(ObservedQuicProtocol, state=server_state),
+        stream_handler=stream_handler_factory(server_state),
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cert_path, key_path = ensure_self_signed_cert(
+        DATA_DIR / "certs" / "server.pem",
+        DATA_DIR / "certs" / "server-key.pem",
+    )
+    configuration = build_quic_configuration(cert_path, key_path)
+    # Normal uploads keep both versions available; the client offers v2 first
+    # and aioquic can reselect within the handshake.
+    configuration.supported_versions = [VERSION_2, VERSION_1]
     quic_server = await serve(
         QUIC_HOST,
         QUIC_PORT,
@@ -472,7 +522,30 @@ async def lifespan(app: FastAPI):
         stream_handler=stream_handler_factory(server_state),
     )
     app.state.quic_server = quic_server
+
+    diag_servers: Dict[str, Any] = {}
+    diag_ports = {"v1_only": DIAG_V1_PORT, "v2_only": DIAG_V2_PORT}
+    for policy in DIAG_POLICIES:
+        port = diag_ports[policy]
+        if port <= 0 or port == QUIC_PORT:
+            continue
+        try:
+            diag_servers[policy] = await serve_version_policy(
+                policy, QUIC_HOST, port, cert_path, key_path
+            )
+            server_state.diag_listeners[policy] = {
+                "port": port,
+                "versions": list(SERVER_POLICY_VERSIONS[policy]),
+            }
+        except OSError as exc:
+            # Port clash must not take the whole drill service down.
+            server_state.diag_errors[policy] = f"{type(exc).__name__}: {exc}"
+    app.state.diag_servers = diag_servers
+
     yield
+
+    for diag_server in diag_servers.values():
+        diag_server.close()
     quic_server.close()
 
 
@@ -481,7 +554,27 @@ app = FastAPI(title="QUIC drill receiver", lifespan=lifespan)
 
 @app.get("/health")
 async def health() -> Dict[str, Any]:
-    return {"ok": True, "service": "quic-server", "quic_port": QUIC_PORT}
+    return {
+        "ok": True,
+        "service": "quic-server",
+        "quic_port": QUIC_PORT,
+        "upload_versions": [VERSION_2, VERSION_1],
+        "diag_listeners": server_state.diag_listeners,
+        "diag_errors": server_state.diag_errors,
+    }
+
+
+@app.get("/versions")
+async def versions() -> Dict[str, Any]:
+    return {
+        "upload_listener": {
+            "host": QUIC_HOST,
+            "port": QUIC_PORT,
+            "supported_versions": [VERSION_2, VERSION_1],
+        },
+        "diag_listeners": server_state.diag_listeners,
+        "diag_errors": server_state.diag_errors,
+    }
 
 
 @app.post("/drills")

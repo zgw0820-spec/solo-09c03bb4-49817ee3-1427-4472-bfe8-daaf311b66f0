@@ -11,12 +11,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .diagnostics import (
+    CLIENT_PROFILES,
+    OUTCOME_TEXT,
+    StartVersionDiagRequest,
+    describe_policies,
+    version_diag_manager,
+)
 from .manager import (
     RELAY_CONTROL_URL,
     SERVER_STATUS_URL,
     StartDrillRequest,
     manager,
 )
+from .quic_versions import version_spec_text
 
 
 HTTP_HOST = os.getenv("HTTP_HOST", "0.0.0.0")
@@ -29,6 +37,7 @@ STATIC_DIR = BASE_DIR / "static"
 async def lifespan(app: FastAPI):
     await manager.startup()
     yield
+    await version_diag_manager.shutdown()
     await manager.shutdown()
 
 
@@ -50,6 +59,82 @@ async def health() -> Dict[str, Any]:
         "relay_control_url": RELAY_CONTROL_URL,
         "server_status_url": SERVER_STATUS_URL,
     }
+
+
+@app.get("/api/version-diag/config")
+async def version_diag_config() -> Dict[str, Any]:
+    policies = describe_policies()
+    listeners: Dict[str, Any] = {}
+    listener_errors: Dict[str, Any] = {}
+    listener_check_ok = False
+    if manager.http is not None:
+        try:
+            response = await manager.http.get(f"{SERVER_STATUS_URL}/versions", timeout=1.2)
+            if response.status_code == 200:
+                body = response.json()
+                listeners = body.get("diag_listeners") or {}
+                listener_errors = body.get("diag_errors") or {}
+                listener_check_ok = True
+        except httpx.HTTPError:
+            pass
+    for policy in policies:
+        listener = listeners.get(policy["policy"]) or {}
+        policy["listening"] = bool(listener)
+        policy["listening_port"] = listener.get("port")
+        policy["listener_error"] = listener_errors.get(policy["policy"])
+
+    return {
+        "listener_check_ok": listener_check_ok,
+        "server_policies": policies,
+        "client_profiles": [
+            {
+                "key": profile["key"],
+                "label": profile["label"],
+                "versions": profile["versions"],
+                "versions_text": version_spec_text(profile["versions"]),
+            }
+            for profile in CLIENT_PROFILES
+        ],
+        "targets": [
+            {"key": "server", "label": "真实服务端监听（按所选版本策略）"},
+            {"key": "silent", "label": "无响应目标（真实发首包，仅演示超时未核实）"},
+        ],
+        "outcome_text": OUTCOME_TEXT,
+    }
+
+
+@app.post("/api/version-diag")
+async def create_version_diag(req: StartVersionDiagRequest) -> Dict[str, Any]:
+    record = version_diag_manager.create(req)
+    return record.snapshot()
+
+
+@app.get("/api/version-diag")
+async def list_version_diag() -> Dict[str, Any]:
+    return {
+        "active_rounds": version_diag_manager.active_rounds,
+        "peak_concurrent_rounds": version_diag_manager.peak_concurrent_rounds,
+        "rounds": [
+            {
+                "diag_id": record.diag_id,
+                "label": record.params.get("resolved_label"),
+                "status": record.status,
+                "server_policy": record.params.get("server_policy"),
+                "target": record.params.get("target"),
+                "created_at": record.created_at,
+            }
+            for record in version_diag_manager.list()
+        ]
+    }
+
+
+@app.get("/api/version-diag/{diag_id}")
+async def get_version_diag(diag_id: str) -> Dict[str, Any]:
+    try:
+        record = version_diag_manager.get(diag_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="diag round not found")
+    return record.snapshot()
 
 
 @app.post("/api/drills")

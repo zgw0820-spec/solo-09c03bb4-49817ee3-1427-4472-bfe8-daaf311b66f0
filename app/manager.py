@@ -19,6 +19,7 @@ from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.packet import QuicErrorCode
 
 from .framing import ALPN_PROTOCOL, encode_header
+from .quic_versions import VERSION_1, VERSION_2
 
 
 RELAY_CONTROL_URL = os.getenv("RELAY_CONTROL_URL", "http://127.0.0.1:8082").rstrip("/")
@@ -254,6 +255,9 @@ class DrillManager:
             max_data=1024 * 1024 * 1024,
             max_stream_data=64 * 1024 * 1024,
         )
+        # Upload drills deliberately prefer v2 with v1 available, the same
+        # profile described by the version diagnostics panel.
+        configuration.supported_versions = [VERSION_2, VERSION_1]
         # The drill uses an ephemeral self-signed certificate inside a private
         # Compose network; transport security is still real TLS 1.3/QUIC.
         configuration.verify_mode = ssl.CERT_NONE
